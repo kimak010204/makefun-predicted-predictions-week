@@ -23,6 +23,8 @@ never places an order or uses an API key.
 """
 
 import argparse
+import gzip
+import http.client
 import json
 import math
 import os
@@ -158,14 +160,18 @@ class HttpError(RuntimeError):
         self.body = body
 
 
-def http_json(method, url, api_key=None, payload=None, attempts=3):
+def http_json(method, url, api_key=None, payload=None, attempts=6):
     """JSON HTTP request with a custom User-Agent and simple backoff.
 
     Retrying a POST /v1/orders with the same client_order_id is safe: the
     venue returns the first order for a repeated client_order_id.
     """
     data = None
-    headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json",
+        "Accept-Encoding": "gzip",
+    }
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     if payload is not None:
@@ -176,7 +182,10 @@ def http_json(method, url, api_key=None, payload=None, attempts=3):
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
-                body = response.read().decode("utf-8", "replace")
+                raw = response.read()
+                if response.headers.get("Content-Encoding") == "gzip":
+                    raw = gzip.decompress(raw)
+                body = raw.decode("utf-8", "replace")
                 return json.loads(body) if body.strip() else {}
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", "replace") if exc.fp else ""
@@ -184,7 +193,15 @@ def http_json(method, url, api_key=None, payload=None, attempts=3):
             # Client errors other than rate limiting will not heal by retrying.
             if exc.code < 500 and exc.code != 429:
                 raise last_error
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            ConnectionError,
+            http.client.IncompleteRead,
+            http.client.RemoteDisconnected,
+        ) as exc:
+            # The venue intermittently truncates large instrument pages;
+            # a fresh request usually lands whole.
             last_error = exc
         if attempt + 1 < attempts:
             delay = min(30, 2 * (2 ** attempt))
@@ -258,7 +275,7 @@ def fetch_instruments(api_url, api_key, max_items=2000):
         params = {
             "asset_class": "prediction",
             "resolution_status": "open",
-            "limit": "100",
+            "limit": "50",
         }
         if cursor:
             params["cursor"] = cursor
